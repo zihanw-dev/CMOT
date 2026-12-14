@@ -45,11 +45,18 @@ def run(args):
         raise ValueError("Expected distinct nonnegative seed values")
     shared = ["--data", args.data, "--backbone", args.backbone]
     common = [*shared, "--output", args.output]
+    splits = {}
+    for task in TASKS:
+        target = task.split("-")[1]
+        path = args.data / args.backbone / task / "split.json"
+        record = json.loads(path.read_text(encoding="utf-8")).get("target_split")
+        if not record or record["target"] != target:
+            raise ValueError(f"Expected a matching split from images.py extract in {path}")
+        if splits.setdefault(target, record["sha256"]) != record["sha256"]:
+            raise ValueError(f"Use the same {target} manifests for both source domains")
     for task in TASKS:
         src, tgt = task.split("-")
         options = ["--src", src, "--tgt", tgt]
-        if args.input:
-            execute("prepare.py", *shared, *options, "--input", args.input)
         for seed in args.seeds:
             execute(
                 "adapt.py",
@@ -83,9 +90,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backbone", choices=("res18", "res50"), default="res18")
     parser.add_argument(
-        "--input", type=Path, help="Convert MAT files first. Omit for prepared arrays."
+        "--data", type=Path, default=Path("data"), help="Features from images.py extract"
     )
-    parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--output", type=Path, default=Path("runs"))
     parser.add_argument("--seeds", nargs="+", type=int, default=list(range(5)))
     parser.add_argument("--tau", type=float, default=64.0)

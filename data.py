@@ -38,12 +38,6 @@ def validate(x, y, dim):
             raise ValueError("Non-finite features")
 
 
-def save_split(folder, name, x, y=None):
-    np.save(folder / f"{name}.npy", x, allow_pickle=False)
-    if y is not None:
-        np.save(folder / f"{name}_labels.npy", y, allow_pickle=False)
-
-
 def read_split(folder, name, dim):
     x = np.load(folder / f"{name}.npy", mmap_mode="r", allow_pickle=False)
     y = None

@@ -12,6 +12,9 @@ data/
 runs/
 checkpoints/
 manifests/
+*.label
+*.csv
+split.json
 *.log
 *.pt
 *.pth

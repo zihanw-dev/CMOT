@@ -34,17 +34,6 @@ def evaluate(args):
     folder = task_path(args.output, args)
     data = task_path(args.data, args)
     x, y = read_split(data, "test", DIMENSIONS[args.backbone])
-    split = data / "split.json"
-    overlap = (
-        json.loads(split.read_text(encoding="utf-8"))["test_overlap_rows"]
-        if split.exists()
-        else []
-    )
-    keep = torch.ones(len(x), dtype=torch.bool)
-    keep[overlap] = False
-    if not keep.any():
-        raise ValueError("All test features match the development data")
-    filtered = {}
     scores = {}
     signature = None
     for seed in args.seeds:
@@ -59,7 +48,6 @@ def evaluate(args):
             raise ValueError("Inconsistent methods or sharpness across seeds")
         signature = current
         scores[seed] = {}
-        filtered[seed] = {}
         for name, w in arrays.items():
             blocks = []
             for start in range(0, len(x), 2048):
@@ -68,15 +56,12 @@ def evaluate(args):
                 blocks.append(angular_error(angles, torch.from_numpy(y[batch])))
             errors = torch.cat(blocks)
             scores[seed][name] = float(errors.mean())
-            filtered[seed][name] = float(errors[keep].mean())
 
     summary = {}
     for name in sorted(signature[0]):
         values = [r[name] for r in scores.values()]
         summary[name] = {"mean": mean(values), "sd": stdev(values) if len(values) > 1 else None}
     report = {"samples": len(x), "tau": signature[1], "seeds": scores, "degrees": summary}
-    if overlap:
-        report["excluding_exact_matches"] = {"samples": int(keep.sum()), "seeds": filtered}
     filename = "test-" + "-".join(map(str, args.seeds)) + ".json"
     write_json(folder / filename, report)
     print(json.dumps(report, indent=2))

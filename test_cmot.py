@@ -1,12 +1,15 @@
 """Small CPU checks. No benchmark data are required."""
 
+import csv
+import tempfile
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 from pathlib import Path
 
 import numpy as np
-from prepare import partitions
+from split_data import annotations, partition, split_target
+from images import target_faces
 
 import torch
 import adapt
@@ -74,6 +77,78 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(len(presets) * len(weights), expected)
 
 
+class SplitTests(unittest.TestCase):
+    def test_seed_counts_and_coverage(self):
+        for n, counts in [(45000, (4500, 4500, 36000)), (16674, (1667, 1667, 13340))]:
+            rows = [(i, 0.1, 0.1) for i in range(n)]
+            result = partition(rows, 7)
+            self.assertEqual(tuple(map(len, result.values())), counts)
+            self.assertEqual(result, partition(rows, 7))
+            self.assertNotEqual(result["adapt"], partition(rows, 8)["adapt"])
+            self.assertEqual(sorted(r for part in result.values() for r in part), rows)
+
+    def test_invalid_samples(self):
+        with self.assertRaisesRegex(ValueError, "ten"):
+            partition([(i, 0.1, 0.2) for i in range(9)], 0)
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            partition([("image", 0.1, 0.2)] * 10, 0)
+
+    def test_target_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            labels = root / "labels"
+            labels.mkdir()
+            images = root / "face images"
+            out = root / "manifests"
+            for i in (1, 0):
+                rows = [f"face{i}_{j}.jpg L R p{i} day gaze head 0.1,-0.2 0,0" for j in range(10)]
+                (labels / f"p{i:02}.label").write_text(
+                    "header\n" + "\n".join(rows), encoding="utf-8"
+                )
+            record = split_target(labels, out, "DM", 3, images)
+            self.assertEqual(record["counts"], {"adapt": 2, "val": 2, "test": 16})
+            sets, meta = target_faces(out, "DM")
+            self.assertEqual(record, meta)
+            self.assertIsNone(sets["adapt"].labels)
+            self.assertTrue(
+                all(p.parent == images.resolve() for d in sets.values() for p in d.inputs)
+            )
+            np.testing.assert_allclose(sets["val"].labels[0], [0.1, -0.2])
+            with self.assertRaises(FileExistsError):
+                split_target(labels, out, "DM", 4, images)
+            with self.assertRaisesRegex(ValueError, "Target domain"):
+                target_faces(out, "DD")
+            (out / "val.csv").write_text("path,yaw,pitch", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                target_faces(out, "DM")
+
+    def test_csv_and_coordinate_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "train_label"
+            for domain, line in [
+                ("DE", "img.jpg -0.3,0.1 other"),
+                ("DG", "img.jpg L R p gaze 0.1,-0.3"),
+                ("DD", "img.jpg L R p gaze head 0.1,-0.3 other"),
+            ]:
+                src.write_text("header\n" + line, encoding="utf-8")
+                self.assertEqual(list(annotations(src, domain))[0][1:], (0.1, -0.3))
+            csv_path = root / "input.csv"
+            with csv_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(["path", "yaw", "pitch"])
+                writer.writerows([(f"face, {i}.png", 0.2, 0.3) for i in range(11)])
+            out = root / "out"
+            split_target(csv_path, out, "DD")
+            sets, _ = target_faces(out, "DD")
+            self.assertEqual(len(sets["test"]), 9)
+            self.assertEqual(len(sets["adapt"]), 1)
+            np.testing.assert_allclose(sets["test"].labels[0], [0.2, 0.3])
+            csv_path.write_text("path,yaw,pitch\na.jpg,nan,0", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                list(annotations(csv_path, "DD"))
+
+
 class ProtocolTests(unittest.TestCase):
     def test_macro_uses_matched_seeds(self):
         reports = {
@@ -83,27 +158,6 @@ class ProtocolTests(unittest.TestCase):
         macro = summarize(reports, [0, 1])[-1]
         self.assertEqual(macro["mean_deg"], 1.5)
         self.assertEqual(macro["sd_deg"], 0)
-
-    def test_repeated_labels(self):
-        x = np.arange(20, dtype=np.float32).reshape(10, 2)
-        y = x.copy()
-        y[3] = y[1]
-        idx = np.arange(2, 10)
-        pool = x, y
-        tr = x[:1], y[:1]
-        test = x[idx], y[idx]
-        a, v, t, n = partitions(pool, tr, test, "res18")
-        np.testing.assert_array_equal(v, [1])
-        np.testing.assert_array_equal(t, idx)
-        self.assertEqual(n, 0)
-        a, v, t, n = partitions(pool, tr, test, "res50")
-        self.assertEqual(n, 1)
-        np.testing.assert_array_equal(np.sort(np.concatenate((a, v, t))), np.arange(10))
-
-    def test_missing_reference_rows(self):
-        a = np.ones((1, 2))
-        with self.assertRaises(ValueError):
-            partitions((a, a), (a, a), (a, a), "res18")
 
     def test_validation_only_fit(self):
         args = SimpleNamespace(

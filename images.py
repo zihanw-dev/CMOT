@@ -1,6 +1,8 @@
 """Optional source training and feature extraction from preprocessed face crops."""
 
 import csv
+import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +11,8 @@ import torch
 from torch import nn
 from torch.utils.data import Dataset, DataLoader
 
-from data import DIMENSIONS, digest, task_parser, task_path, write_json
+from data import DIMENSIONS, task_parser, task_path, write_json
+from split_data import PARTS, annotations
 
 
 def conv(in_channels, out_channels, size, stride=1):
@@ -60,18 +63,24 @@ def encoder(backbone):
 
 
 class Faces(Dataset):
-    def __init__(self, manifest, labels):
+    def __init__(self, manifest, domain=None, image_root=None):
         self.inputs = []
-        self.labels = []
-        with manifest.open(encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
-                self.inputs.append((manifest.parent / row["path"]).resolve())
-                if labels:
-                    self.labels.append((float(row["yaw"]), float(row["pitch"])))
+        self.labels = None
+        if domain is None:
+            with manifest.open(encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                if reader.fieldnames != ["path"]:
+                    raise ValueError("The adaptation manifest must contain only image paths")
+                self.inputs = [(manifest.parent / row["path"]).resolve() for row in reader]
+        else:
+            labels = []
+            for path, yaw, pitch in annotations(manifest, domain, image_root):
+                self.inputs.append(path)
+                labels.append((yaw, pitch))
+            self.labels = np.asarray(labels, dtype=np.float32)
         if not self.inputs or len(set(self.inputs)) != len(self.inputs):
             raise ValueError(f"Empty manifest or repeated image paths in {manifest}")
-        self.labels = np.array(self.labels, dtype=np.float32) if labels else None
-        if labels and not np.isfinite(self.labels).all():
+        if self.labels is not None and not np.isfinite(self.labels).all():
             raise ValueError("Non-finite gaze labels")
 
     def __len__(self):
@@ -85,9 +94,30 @@ class Faces(Dataset):
         return x if self.labels is None else (x, self.labels[index])
 
 
+def source_faces(args):
+    source = args.source or args.manifests / "source.csv"
+    return Faces(source, args.src, args.source_root)
+
+
+def target_faces(folder, target):
+    """Check split provenance before extracting any target features."""
+    record = json.loads((folder / "split.json").read_text(encoding="utf-8"))
+    if record["target"] != target:
+        raise ValueError("Target domain does not match the saved split")
+    datasets = {}
+    for key in PARTS:
+        manifest = folder / f"{key}.csv"
+        if hashlib.sha256(manifest.read_bytes()).hexdigest() != record["sha256"][key]:
+            raise ValueError(f"Manifest changed after splitting: {manifest}")
+        datasets[key] = Faces(manifest, None if key == "adapt" else target)
+        if len(datasets[key]) != record["counts"][key]:
+            raise ValueError(f"Manifest size mismatch: {manifest}")
+    return datasets, record
+
+
 def pretrain(args):
     torch.manual_seed(args.seed)
-    dataset = Faces(args.manifests / "source.csv", True)
+    dataset = source_faces(args)
     model = encoder(args.backbone)
     network = nn.Sequential(
         model,
@@ -131,10 +161,8 @@ def extract(args):
             raise ValueError("Checkpoint source or backbone mismatch")
         model.load_state_dict({k: torch.from_numpy(saved[k]) for k in model.state_dict()})
     model.to(args.device).eval()
-    datasets = {
-        key: Faces(args.manifests / f"{key}.csv", key != "adapt")
-        for key in ("source", "adapt", "val", "test")
-    }
+    targets, record = target_faces(args.manifests, args.tgt)
+    datasets = {"source": source_faces(args), **targets}
     paths = set()
     for dataset in datasets.values():
         if paths.intersection(dataset.inputs):
@@ -142,8 +170,6 @@ def extract(args):
         paths.update(dataset.inputs)
     out = task_path(args.data, args)
     out.mkdir(parents=True)
-    observed = set()
-    overlap = []
     for key, dataset in datasets.items():
         loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.workers)
         x = np.lib.format.open_memmap(
@@ -157,24 +183,26 @@ def extract(args):
             images = batch if key == "adapt" else batch[0]
             x[offset : offset + len(images)] = model(images.to(args.device)).cpu().numpy()
             offset += len(images)
-        if key in ("adapt", "val"):
-            observed.update(map(digest, x))
-        elif key == "test":
-            overlap = [i for i, row in enumerate(x) if digest(row) in observed]
         del x
         if dataset.labels is not None:
             np.save(out / f"{key}_labels.npy", dataset.labels, allow_pickle=False)
         print(key, len(dataset))
     write_json(
         out / "split.json",
-        dict(counts={k: len(v) for k, v in datasets.items()}, test_overlap_rows=overlap),
+        dict(counts={k: len(v) for k, v in datasets.items()}, target_split=record),
     )
 
 
 if __name__ == "__main__":
     parser = task_parser(__doc__)
     parser.add_argument("action", choices=("pretrain", "extract"))
-    parser.add_argument("--manifests", type=Path, required=True)
+    parser.add_argument(
+        "--source", type=Path, help="Labeled source training CSV or headered gaze annotations"
+    )
+    parser.add_argument("--source-root", type=Path, help="Base directory for source image paths")
+    parser.add_argument(
+        "--manifests", type=Path, help="Target manifests produced by split_data.py"
+    )
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--epochs", type=int)
@@ -182,6 +210,10 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
+    if args.action == "extract" and args.manifests is None:
+        parser.error("extract requires --manifests from split_data.py")
+    if args.source is None and args.manifests is None:
+        parser.error("Provide --source or a manifest directory containing source.csv")
     if args.epochs is None:
         args.epochs = 100 if args.src == "DG" else 25
     if min(args.epochs, args.batch_size) < 1 or args.workers < 0:

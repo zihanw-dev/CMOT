@@ -6,7 +6,7 @@ CMOT adapts a gaze predictor across datasets. It uses overlapping regions on the
 
 ## Implementation
 
-CMOT uses Python 3.10+, PyTorch, NumPy, SciPy and Pillow. We recommend CUDA for the full benchmark.
+CMOT uses Python 3.10+, PyTorch, NumPy and Pillow. We recommend CUDA for the full benchmark.
 
 ```bash
 python -m pip install -r requirements.txt
@@ -18,12 +18,12 @@ We use ETH-XGaze and Gaze360 as source datasets and MPIIFaceGaze and EYEDIAP as 
 
 ## Train and test
 
-The ResNet backbone stays frozen during adaptation, so features can be extracted once and reused across experiments.
+Split the target image annotations once per dataset. Use the same target manifests across source domains, backbones and training seeds. Extract features for both domains with the same source-trained ResNet-18 or ResNet-50 and keep the backbone frozen during adaptation.
 
 ```text
-Source training and feature extraction
+Data preparation and feature extraction
+|-- split_data.py   Shuffle target image annotations and write three manifests
 |-- images.py       Train a source encoder and extract ResNet features
-|-- prepare.py      Prepare data splits from existing features
 
 Target adaptation
 |-- data.py         Load features and gaze labels
@@ -35,11 +35,11 @@ Evaluation
 |-- benchmark.py    Run all four transfers across five seeds
 ```
 
-Each target dataset is split by sample into approximately 10% for unlabeled adaptation, 10% for labeled validation and 80% for testing. We use validation labels for model selection and calibration. Testing reports mean angular error in degrees.
+The split follows the sample-level protocol in GLSGE. Pool the participant annotations and shuffle with a fixed seed (default 0). Assign the first tenth to unlabeled adaptation, the next tenth to labeled validation and all remaining samples to testing. Validation labels guide model selection and calibration. Testing reports mean angular error in degrees.
 
-For archived ResNet-50 features, the converter reconstructs test membership from ResNet-18 label counts. It records ambiguous matches and flags exact feature overlaps across splits. The evaluator also reports scores excluding these overlaps.
+The splitter accepts participant annotations or a CSV with image paths, yaw and pitch in radians. It writes image lists without copying the images. A new split can differ from historical benchmark partitions.
 
-Run any script with `--help` to see its input options.
+Run `python split_data.py --help` for input options. Use `images.py pretrain`, `images.py extract`, `adapt.py` and `evaluate.py` in that order.
 
 ## Acknowledgments
 
